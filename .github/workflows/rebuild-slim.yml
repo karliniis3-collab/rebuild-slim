@@ -1,0 +1,441 @@
+name: Rebuild & Flatten Kasm Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_image:
+        description: "Image sumber (tidak akan ditimpa)"
+        required: true
+        default: "dediminari/backupgflow:ttaff"
+      target_image:
+        description: "Tag image baru hasil optimasi"
+        required: true
+        default: "dediminari/backupgflow:slim"
+      compression:
+        description: "Format kompresi layer output (zstd = ekstrak jauh lebih cepat)"
+        type: choice
+        default: "zstd"
+        options:
+          - zstd
+          - gzip
+      clean_safe_cache:
+        description: "Bersihkan cache sementara aman (apt/tmp/cache browser, bukan cookies/login/extensions)?"
+        type: boolean
+        default: false
+      disable_auth:
+        description: "Matikan Basic Auth KasmVNC (true = tanpa login, false = pakai Basic Auth)?"
+        type: boolean
+        default: false
+      bake_kasm_patch:
+        description: "Bake patch HTTP & anti-blacklist KasmVNC langsung ke image?"
+        type: boolean
+        default: true
+      push_image:
+        description: "Push image hasil ke Docker Hub? (matikan untuk dry-run/audit saja)"
+        type: boolean
+        default: true
+
+jobs:
+  flatten:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Aggressively free disk space & configure Docker storage
+        run: |
+          echo "=== Disk sebelum dibersihkan ==="
+          df -h
+
+          # Install pigz untuk kompresi arsip split sementara yang cepat (multi-thread)
+          if ! command -v pigz >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq pigz || true
+          fi
+
+          # Matikan swapfile jika ada untuk membebaskan ruang di /mnt atau /
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /mnt/swapfile /swapfile || true
+
+          # Hapus SDK/tool besar bawaan runner yang tidak dipakai workflow ini
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/share/swift \
+            /usr/share/miniconda \
+            /usr/local/lib/android \
+            /usr/local/lib/node_modules \
+            /usr/local/.ghcup \
+            /usr/local/julia* \
+            /usr/local/aws* \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium \
+            /usr/local/share/phantomjs* \
+            /usr/lib/jvm \
+            /usr/lib/google-cloud-sdk \
+            /usr/lib/llvm-* \
+            /opt/ghc \
+            /opt/az \
+            /opt/hostedtoolcache/CodeQL \
+            /opt/hostedtoolcache/PyPy \
+            /opt/hostedtoolcache/Ruby \
+            /opt/hostedtoolcache/Java_* \
+            /opt/hostedtoolcache/go || true
+
+          sudo apt-get clean || true
+          sudo rm -rf /var/lib/apt/lists/* || true
+          docker system prune -af --volumes || true
+
+          echo "=== Disk sesudah dibersihkan ==="
+          df -h
+
+          # Pilih partisi terlega untuk Docker data-root dan context arsip sementara
+          ROOT_DEV="$(df -Pk / | awk 'NR==2 {print $1}')"
+          ROOT_AVAIL_KB="$(df -Pk / | awk 'NR==2 {print $4}')"
+          MNT_DEV=""
+          MNT_AVAIL_KB=0
+          if [ -d /mnt ]; then
+            MNT_DEV="$(df -Pk /mnt | awk 'NR==2 {print $1}')"
+            MNT_AVAIL_KB="$(df -Pk /mnt | awk 'NR==2 {print $4}')"
+          fi
+
+          DOCKER_ROOT_TARGET=""
+          BUILD_CTX="/tmp/kasm-ctx"
+          if [ -n "$MNT_DEV" ] && [ "$MNT_DEV" != "$ROOT_DEV" ]; then
+            echo "Terdeteksi partisi /mnt terpisah ($MNT_DEV): free=${MNT_AVAIL_KB}KB vs root=${ROOT_AVAIL_KB}KB"
+            if [ "$MNT_AVAIL_KB" -gt "$ROOT_AVAIL_KB" ]; then
+              DOCKER_ROOT_TARGET="/mnt/docker"
+              BUILD_CTX="/tmp/kasm-ctx"
+            else
+              BUILD_CTX="/mnt/kasm-ctx"
+            fi
+          fi
+          echo "BUILD_CTX=${BUILD_CTX}" >> "$GITHUB_ENV"
+
+          # Paksa overlay2 (hindari duplikasi blob containerd-snapshotter di disk runner)
+          sudo python3 - "$DOCKER_ROOT_TARGET" <<'PY'
+          import json, os, sys
+          path = "/etc/docker/daemon.json"
+          data = {}
+          if os.path.exists(path):
+              try:
+                  with open(path) as f:
+                      data = json.load(f)
+              except Exception:
+                  data = {}
+          data["storage-driver"] = "overlay2"
+          features = data.get("features")
+          if not isinstance(features, dict):
+              features = {}
+          features["containerd-snapshotter"] = False
+          data["features"] = features
+          target = sys.argv[1]
+          if target:
+              os.makedirs(target, exist_ok=True)
+              data["data-root"] = target
+          with open(path, "w") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          print("Updated /etc/docker/daemon.json:", data)
+          PY
+
+          sudo systemctl restart docker
+          for _ in $(seq 1 30); do
+            if docker info >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker info --format 'Docker Driver={{.Driver}} Root={{.DockerRootDir}}'
+          echo "Build context dir: $BUILD_CTX"
+
+      - name: Login to Docker Hub
+        if: ${{ inputs.push_image }}
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Pull source image & inspect
+        env:
+          SRC_IMAGE: ${{ inputs.source_image }}
+        run: |
+          docker pull "$SRC_IMAGE"
+          echo "=== Disk setelah pull ==="
+          df -h
+          echo "=== Ukuran image sumber ==="
+          docker images "$SRC_IMAGE"
+          echo "=== Riwayat layer ==="
+          docker history --no-trunc "$SRC_IMAGE" | head -n 40
+          docker inspect --format '{{json .Config}}' "$SRC_IMAGE" > /tmp/src_config.json
+          VOLS="$(python3 -c 'import json; c=json.load(open("/tmp/src_config.json")); print(c.get("Volumes") or "")')"
+          if [ -n "$VOLS" ]; then
+            echo "::warning::Image memiliki Config.Volumes ($VOLS). docker export tidak menyertakan isi mount volume runtime."
+          fi
+
+      - name: Create temp container, audit sizes, optional cache cleanup & KasmVNC patch
+        env:
+          SRC_IMAGE: ${{ inputs.source_image }}
+          CLEAN_SAFE_CACHE: ${{ inputs.clean_safe_cache }}
+          BAKE_KASM_PATCH: ${{ inputs.bake_kasm_patch }}
+          DISABLE_AUTH: ${{ inputs.disable_auth }}
+        run: |
+          docker rm -f kasm-src >/dev/null 2>&1 || true
+          docker run -d --user 0 --name kasm-src --entrypoint /bin/sh "$SRC_IMAGE" -c "sleep 7200" >/dev/null
+
+          echo "=== Audit folder terbesar di root (top 20) ==="
+          docker exec kasm-src sh -c 'du -x -h -d 1 / 2>/dev/null | sort -hr | head -n 20' || true
+
+          echo "=== Audit folder terbesar di /home (top 20) ==="
+          docker exec kasm-src sh -c 'du -x -h -d 3 /home 2>/dev/null | sort -hr | head -n 20' || true
+
+          if [ "$CLEAN_SAFE_CACHE" = "true" ]; then
+            echo "=== Membersihkan cache sementara aman ==="
+            docker exec kasm-src sh -c '
+              rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/archives/partial/* /var/lib/apt/lists/*
+              rm -rf /tmp/* /var/tmp/*
+              find /home -maxdepth 4 -type d \( \
+                -name "Cache" -o -name "Code Cache" -o -name "GPUCache" -o \
+                -name "ShaderCache" -o -name "GrShaderCache" -o -name "DawnCache" \
+              \) -exec rm -rf {} + 2>/dev/null || true
+            '
+            echo "=== Ukuran /home sesudah pembersihan cache aman ==="
+            docker exec kasm-src sh -c 'du -x -h -d 2 /home 2>/dev/null | sort -hr | head -n 15' || true
+          fi
+
+          if [ "$BAKE_KASM_PATCH" = "true" ]; then
+            echo "=== Menerapkan patch HTTP & anti-blacklist KasmVNC ==="
+            docker exec -e DISABLE_AUTH="$DISABLE_AUTH" kasm-src sh -c '
+              set -e
+              if [ -f /dockerstartup/vnc_startup.sh ]; then
+                sed -i "s/ -sslOnly / /g; s/ -sslOnly$//g" /dockerstartup/vnc_startup.sh
+                if [ "$DISABLE_AUTH" = "true" ]; then
+                  if grep -q -- "-FreeKeyMappings " /dockerstartup/vnc_startup.sh && ! grep -q -- "-DisableBasicAuth=1" /dockerstartup/vnc_startup.sh; then
+                    sed -i "s/-FreeKeyMappings /-FreeKeyMappings -DisableBasicAuth=1 /g" /dockerstartup/vnc_startup.sh
+                  elif ! grep -q -- "-DisableBasicAuth=1" /dockerstartup/vnc_startup.sh; then
+                    echo "::warning::-FreeKeyMappings tidak ditemukan di /dockerstartup/vnc_startup.sh; -DisableBasicAuth=1 tidak disisipkan."
+                  fi
+                else
+                  sed -i "s/ -DisableBasicAuth=1//g" /dockerstartup/vnc_startup.sh
+                fi
+              else
+                echo "::warning::/dockerstartup/vnc_startup.sh tidak ditemukan; lewati patch vnc_startup.sh."
+              fi
+              mkdir -p /home/kasm-user/.vnc
+            '
+
+            if [ -f "$GITHUB_WORKSPACE/kasmvnc.yaml" ]; then
+              echo "Menggunakan kasmvnc.yaml dari repository..."
+              docker cp "$GITHUB_WORKSPACE/kasmvnc.yaml" kasm-src:/home/kasm-user/.vnc/kasmvnc.yaml
+            else
+              echo "kasmvnc.yaml tidak ditemukan di repo; menggunakan konfigurasi default..."
+              docker exec kasm-src sh -c 'printf "logging:\n  log_writer_name: all\n  log_dest: logfile\n  level: 100\nnetwork:\n  ssl:\n    require_ssl: false\nsecurity:\n  brute_force_protection:\n    blacklist_threshold: 0\n    blacklist_timeout: 0\n" > /home/kasm-user/.vnc/kasmvnc.yaml'
+            fi
+
+            docker exec kasm-src chown 1000:0 /home/kasm-user/.vnc/kasmvnc.yaml
+            docker exec kasm-src sh -c '[ -d /var/run/pulse ] && chown -R 1000:1000 /var/run/pulse || true; [ -d /home/kasm-user/.config ] && find /home/kasm-user/.config -user 0 -exec chown -h 1000:1000 {} + 2>/dev/null || true'
+            docker exec kasm-src cat /home/kasm-user/.vnc/kasmvnc.yaml
+          fi
+
+      - name: Stream-split container into parallel layers & generate Dockerfile
+        env:
+          SRC_IMAGE: ${{ inputs.source_image }}
+        run: |
+          set -e
+          rm -rf "$BUILD_CTX"
+          mkdir -p "$BUILD_CTX"
+
+          # Cek kandidat folder real (bukan symlink, dan parent-nya juga bukan symlink)
+          CANDIDATES="$(docker exec kasm-src sh -c '
+            for d in usr/lib usr/local usr/share opt home; do
+              parent="$(dirname "$d")"
+              if [ "$parent" != "." ] && [ -L "/$parent" ]; then
+                continue
+              fi
+              if [ -d "/$d" ] && [ ! -L "/$d" ]; then
+                echo "$d"
+              fi
+            done
+          ')"
+          echo "Layer split directories:"
+          echo "$CANDIDATES"
+
+          # Split stream docker export -> beberapa file .tar.gz paralel dalam 1 pass (tanpa ekstrak ke disk)
+          python3 - "$BUILD_CTX" "$CANDIDATES" <<'PY'
+          import json, os, shutil, subprocess, sys, tarfile
+
+          ctx_dir = sys.argv[1]
+          split_dirs = [line.strip().strip("/") for line in sys.argv[2].splitlines() if line.strip()]
+          # Urutkan dari terpanjang agar prefix paling spesifik menang
+          split_dirs_match = sorted(split_dirs, key=len, reverse=True)
+
+          layer_order = ["base"] + [d.replace("/", "-") for d in split_dirs]
+          layer_files = {
+              name: os.path.join(ctx_dir, f"layer-{idx+1:02d}-{name}.tar.gz")
+              for idx, name in enumerate(layer_order)
+          }
+
+          comp_cmd = ["pigz", "-1", "-c"] if shutil.which("pigz") else ["gzip", "-1", "-c"]
+          print("Intermediate compressor:", " ".join(comp_cmd))
+
+          procs = {}
+          tars = {}
+          counts = {name: 0 for name in layer_order}
+          raw_bytes = {name: 0 for name in layer_order}
+          seen_layer = {}
+
+          for name in layer_order:
+              fh = open(layer_files[name], "wb")
+              p = subprocess.Popen(comp_cmd, stdin=subprocess.PIPE, stdout=fh)
+              procs[name] = (p, fh)
+              tars[name] = tarfile.open(fileobj=p.stdin, mode="w|", format=tarfile.PAX_FORMAT)
+
+          def norm(path: str) -> str:
+              while path.startswith("./"):
+                  path = path[2:]
+              return path.lstrip("/").rstrip("/")
+
+          def pick_layer(path: str) -> str:
+              n = norm(path)
+              for d in split_dirs_match:
+                  if n == d or n.startswith(d + "/"):
+                      return d.replace("/", "-")
+              return "base"
+
+          exp = subprocess.Popen(["docker", "export", "kasm-src"], stdout=subprocess.PIPE)
+          assert exp.stdout is not None
+          try:
+              with tarfile.open(fileobj=exp.stdout, mode="r|") as src:
+                  for ti in src:
+                      n = norm(ti.name)
+                      target_layer = pick_layer(ti.name)
+                      # Jaga hardlink lintas layer: taruh di layer yang sama dengan target aslinya
+                      if ti.islnk():
+                          ln = norm(ti.linkname)
+                          if ln in seen_layer:
+                              target_layer = seen_layer[ln]
+                      seen_layer[n] = target_layer
+                      fobj = src.extractfile(ti) if ti.isreg() else None
+                      tars[target_layer].addfile(ti, fobj)
+                      counts[target_layer] += 1
+                      raw_bytes[target_layer] += ti.size if ti.isreg() else 0
+          finally:
+              for name in layer_order:
+                  tars[name].close()
+                  procs[name][0].stdin.close()
+              exp_rc = exp.wait()
+              for name in layer_order:
+                  p, fh = procs[name]
+                  rc = p.wait()
+                  fh.close()
+                  if rc != 0:
+                      sys.exit(f"Compressor gagal untuk layer {name}: rc={rc}")
+              if exp_rc != 0:
+                  sys.exit(f"docker export gagal: rc={exp_rc}")
+
+          # Susun Dockerfile + kembalikan seluruh metadata Config asli
+          cfg = json.load(open("/tmp/src_config.json"))
+          lines = ["FROM scratch"]
+          print("\n=== Ringkasan layer hasil split ===")
+          for idx, name in enumerate(layer_order):
+              fpath = layer_files[name]
+              if counts[name] == 0:
+                  os.remove(fpath)
+                  print(f"  [skip kosong] {name}")
+                  continue
+              gz_mb = os.path.getsize(fpath) / (1024 * 1024)
+              raw_mb = raw_bytes[name] / (1024 * 1024)
+              print(f"  layer-{idx+1:02d}-{name}.tar.gz : {counts[name]:7d} item | raw ~{raw_mb:7.1f} MiB | gz {gz_mb:7.1f} MiB")
+              lines.append(f"ADD {os.path.basename(fpath)} /")
+
+          def esc_env(val: str) -> str:
+              return val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+
+          for item in (cfg.get("Env") or []):
+              if "=" not in item:
+                  continue
+              k, v = item.split("=", 1)
+              if "\n" in v or "\r" in v:
+                  print(f"::warning::Lewati ENV multiline: {k}")
+                  continue
+              lines.append(f'ENV {k}="{esc_env(v)}"')
+
+          # Jika image sumber pernah ter-commit dengan wrapper /bin/sh -c dari kasm.sh,
+          # kembalikan USER/ENTRYPOINT/CMD KasmVNC asli secara otomatis.
+          ep = cfg.get("Entrypoint") or []
+          cmd = cfg.get("Cmd") or []
+          user = cfg.get("User") or ""
+          if ep == ["/bin/sh"] and len(cmd) >= 3 and cmd[0] == "-c" and "kasmvnc.yaml" in cmd[1]:
+              print("::warning::Terdeteksi wrapper /bin/sh -c dari docker commit pada image sumber; mengembalikan USER/ENTRYPOINT/CMD KasmVNC asli.")
+              ep = ["/dockerstartup/kasm_default_profile.sh", "/dockerstartup/vnc_startup.sh", "/dockerstartup/kasm_startup.sh"]
+              cmd = ["--tail-log"]
+              user = "1000"
+
+          if cfg.get("WorkingDir"):
+              lines.append(f'WORKDIR {cfg["WorkingDir"]}')
+          if user:
+              lines.append(f"USER {user}")
+          for port in sorted((cfg.get("ExposedPorts") or {}).keys()):
+              lines.append(f"EXPOSE {port}")
+          for vol in sorted((cfg.get("Volumes") or {}).keys()):
+              lines.append(f"VOLUME {json.dumps([vol])}")
+          if cfg.get("StopSignal"):
+              lines.append(f'STOPSIGNAL {cfg["StopSignal"]}')
+          if ep:
+              lines.append(f"ENTRYPOINT {json.dumps(ep)}")
+          if cmd:
+              lines.append(f"CMD {json.dumps(cmd)}")
+
+          dockerfile = os.path.join(ctx_dir, "Dockerfile")
+          with open(dockerfile, "w") as df:
+              df.write("\n".join(lines) + "\n")
+          print("\n=== Dockerfile yang dihasilkan ===")
+          print("\n".join(lines))
+          PY
+
+          echo "=== Menghapus container & image sumber SEBELUM build/push ==="
+          docker rm -f kasm-src >/dev/null 2>&1 || true
+          docker rmi -f "$SRC_IMAGE" >/dev/null 2>&1 || true
+          docker system prune -af --volumes >/dev/null 2>&1 || true
+          df -h
+          ls -lh "$BUILD_CTX"
+
+      - name: Setup Buildx (docker-container driver for zstd OCI layers)
+        if: ${{ inputs.push_image }}
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker-container
+
+      - name: Build & push multi-layer zstd image directly to Docker Hub
+        if: ${{ inputs.push_image }}
+        env:
+          TARGET_IMAGE: ${{ inputs.target_image }}
+          COMPRESSION: ${{ inputs.compression }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --output "type=image,name=${TARGET_IMAGE},compression=${COMPRESSION},compression-level=3,force-compression=true,oci-mediatypes=true,push=true" \
+            "$BUILD_CTX"
+
+          echo "=== Verifikasi manifest remote ==="
+          docker buildx imagetools inspect --raw "$TARGET_IMAGE" | python3 -c '
+          import json, sys
+          m = json.load(sys.stdin)
+          layers = m.get("layers", [])
+          total = sum(l.get("size", 0) for l in layers)
+          print(f"Total layers: {len(layers)}, Compressed total: {total/1e9:.2f} GB ({total/1024**3:.2f} GiB)")
+          for i, l in enumerate(layers):
+              sz = l.get("size", 0) / 1024**2
+              mt = l.get("mediaType", "")
+              print(f"  layer {i:2d}: {sz:8.1f} MiB  {mt}")
+          '
+          df -h
+
+      - name: Cleanup temp files
+        if: always()
+        run: |
+          docker rm -f kasm-src >/dev/null 2>&1 || true
+          rm -rf /tmp/src_config.json /tmp/kasm-ctx /mnt/kasm-ctx "${BUILD_CTX:-}" || true
